@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import random
+import time
 
 from google import genai
 from google.genai import errors, types
@@ -21,7 +22,8 @@ from src.agent.schemas import (
 )
 
 logger = logging.getLogger(__name__)
-_TRANSIENT_STATUS_CODES = {429, 500, 503, 504}
+_TRANSIENT_STATUS_CODES = {429, 500, 502, 503, 504}
+_DEFAULT_MODEL_COOLDOWN_SECONDS = 60.0
 
 
 class GeminiProvider(BaseLLMProvider):
@@ -35,6 +37,7 @@ class GeminiProvider(BaseLLMProvider):
         api_key: str,
         model: str,
         fallback_models: list[str] | None = None,
+        cooldown_seconds: float = _DEFAULT_MODEL_COOLDOWN_SECONDS,
     ) -> None:
         self._client = genai.Client(
             api_key=api_key,
@@ -42,6 +45,14 @@ class GeminiProvider(BaseLLMProvider):
         )
         candidates = [model, *(fallback_models or [])]
         self._models = list(dict.fromkeys(m for m in candidates if m))
+        self._cooldown_seconds = cooldown_seconds
+        self._cooldowns: dict[str, float] = {}
+
+    def _active_models(self) -> list[str]:
+        """Return models not in cooldown, or all models if every one is cooled down."""
+        now = time.monotonic()
+        healthy = [m for m in self._models if self._cooldowns.get(m, 0.0) <= now]
+        return healthy if healthy else list(self._models)
 
     async def _generate_with_fallback(
         self,
@@ -49,30 +60,37 @@ class GeminiProvider(BaseLLMProvider):
         contents: list[types.Content],
         config: types.GenerateContentConfig,
     ) -> types.GenerateContentResponse:
-        """Call Gemini async API with fallback models and backoff on transient errors."""
+        """Call Gemini async API with fallback models, cooldowns, and backoff."""
         last_error: Exception | None = None
         max_rounds = 4
 
         for round_idx in range(max_rounds):
-            for idx, model_name in enumerate(self._models):
+            models_to_try = self._active_models() if round_idx == 0 else list(self._models)
+            for idx, model_name in enumerate(models_to_try):
                 try:
-                    return await self._client.aio.models.generate_content(
+                    response = await self._client.aio.models.generate_content(
                         model=model_name,
                         contents=contents,
                         config=config,
                     )
-                except errors.APIError as exc:
+                    self._cooldowns.pop(model_name, None)
+                    return response
+                except (errors.APIError, TimeoutError) as exc:
                     last_error = exc
-                    if exc.code not in _TRANSIENT_STATUS_CODES:
+                    if isinstance(exc, errors.APIError) and exc.code not in _TRANSIENT_STATUS_CODES:
                         raise
 
-                    has_next_model = idx < len(self._models) - 1
+                    if self._cooldown_seconds > 0:
+                        self._cooldowns[model_name] = time.monotonic() + self._cooldown_seconds
+
+                    has_next_model = idx < len(models_to_try) - 1
                     if has_next_model:
+                        reason = exc.code if isinstance(exc, errors.APIError) else "timeout"
                         logger.warning(
                             "Gemini model '%s' returned %s; falling back to '%s'.",
                             model_name,
-                            exc.code,
-                            self._models[idx + 1],
+                            reason,
+                            models_to_try[idx + 1],
                         )
                         continue
 

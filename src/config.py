@@ -29,7 +29,11 @@ class Settings(BaseSettings):
     llm_api_key: str = ""
     llm_model: str = "gemini-3.5-flash-lite"
     llm_fallback_models: Annotated[list[str], NoDecode] = Field(
-        default_factory=lambda: ["gemini-3.1-flash-lite"]
+        default_factory=lambda: [
+            "gemini-3.1-flash-lite",
+            "gemini-2.5-flash",
+            "gemini-2.5-flash-lite",
+        ]
     )
     llm_base_url: str | None = None
 
